@@ -295,8 +295,9 @@ class LifecycleProbeAgent:
         self._events.append("setup")
 
     @agent.teardown
-    async def teardown(self) -> None:
+    async def teardown(self) -> list[str]:
         self._events.append("teardown")
+        return list(self._events)
 
     @agent.accepts(mid_turn=MidTurn.ENQUEUE)
     async def whoami(self, message: TextMessage) -> TextReply:
@@ -808,8 +809,8 @@ async def test_setup_runs_before_the_first_message_and_teardown_after_close(
     await _wait_for_events(handle, "setup", "whoami:Ada")
 
     await handle.signal("close")
-    await handle.result()
-    assert await handle.query(LifecycleProbeAgent.events) == [
+    assert workflow._Definition.must_from_class(LifecycleProbeAgent).ret_type == list[str]
+    assert await handle.result() == [
         "setup",
         "whoami:Ada",
         "teardown",

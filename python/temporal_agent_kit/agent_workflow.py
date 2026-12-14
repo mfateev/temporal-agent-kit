@@ -1027,12 +1027,13 @@ def setup(fn: Callable[[Any], Awaitable[None]], /) -> Callable[[Any], Awaitable[
     return fn
 
 
-def teardown(fn: Callable[[Any], Awaitable[None]], /) -> Callable[[Any], Awaitable[None]]:
-    """Mark an ``async def (self) -> None`` method to run once when the agent stops: after
+def teardown(fn: Callable[[Any], Awaitable[_R]], /) -> Callable[[Any], Awaitable[_R]]:
+    """Mark an async method to run once when the agent stops: after
     ``close`` has drained every in-flight message, or when the workflow is cancelled. Optional;
     at most one per agent.
 
-    It runs only if setup completed, and not when the workflow fails."""
+    Its return value is the workflow result on normal close. Cancellation runs the hook for
+    cleanup and propagates cancellation. The hook only runs if setup completed."""
     setattr(fn, _TEARDOWN_MARKER, True)
     return fn
 
@@ -1058,7 +1059,7 @@ def _lifecycle_hook(cls: type, marker: str, decorator: str) -> str | None:
     params = [p for p in inspect.signature(fn).parameters if p != "self"]
     if not inspect.iscoroutinefunction(fn) or params:
         raise TypeError(
-            f"@agent.{decorator} {name!r} must be `async def {name}(self) -> None`."
+            f"@agent.{decorator} {name!r} must be `async def {name}(self)`."
         )
     return name
 
@@ -1123,7 +1124,7 @@ def _validating_init(cls: type, spec: AgentInitData | None) -> Callable[..., Non
 
 def _generated_run(
     cls: type, setup_name: str | None, teardown_name: str | None
-) -> Callable[..., Awaitable[None]]:
+) -> Callable[..., Awaitable[Any]]:
     """Build the ``@workflow.run`` for an agent class: setup, the turn loop, teardown.
 
     Temporal requires ``run`` and ``__init__`` to have identical parameters, comparing the raw
@@ -1131,7 +1132,7 @@ def _generated_run(
     decodes the input from ``run``'s type hints, which are ``Any`` here so that bad input
     reaches :func:`_validating_init` instead of failing the decode."""
 
-    async def run(self: Any, *args: Any) -> None:
+    async def run(self: Any, *args: Any) -> Any:
         runner = _runner_of(self)
         if setup_name is not None:
             await getattr(self, setup_name)()
@@ -1142,13 +1143,18 @@ def _generated_run(
                 await getattr(self, teardown_name)()
             raise
         if teardown_name is not None:
-            await getattr(self, teardown_name)()
+            return await getattr(self, teardown_name)()
+        return None
 
+    result_type = None
+    if teardown_name is not None:
+        hook = getattr(cls, teardown_name)
+        result_type = get_type_hints(hook, localns={cls.__name__: cls}).get("return", Any)
     init_params = [p for p in inspect.signature(cls.__init__).parameters if p != "self"]
     run.__qualname__ = f"{cls.__qualname__}.run"
     run.__module__ = cls.__module__
-    run.__signature__ = inspect.signature(cls.__init__)  # type: ignore[attr-defined]
-    run.__annotations__ = {name: Any for name in init_params} | {"return": None}
+    run.__signature__ = inspect.signature(cls.__init__).replace(return_annotation=result_type)  # type: ignore[attr-defined]
+    run.__annotations__ = {name: Any for name in init_params} | {"return": result_type}
     setattr(run, _GENERATED_RUN_MARKER, True)
     return workflow.run(run)
 
@@ -1215,7 +1221,7 @@ def defn(
 
     The agent does not write ``run``: the generated one awaits the ``@agent.setup`` method (if
     any), drives the runner's turn loop until ``close`` drains, then awaits the
-    ``@agent.teardown`` method (if any). Defining ``run`` yourself raises.
+    ``@agent.teardown`` method (if any) and returns its value as the workflow result. Defining ``run`` yourself raises.
 
     ``name`` is the workflow type name (defaults to the class name). Any other
     ``@workflow.defn`` setting goes in ``workflow_options`` (see
